@@ -90,10 +90,12 @@ class GuyBot(commands.Bot):
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS settings(guild_id INTEGER NOT NULL,key TEXT NOT NULL,value TEXT,PRIMARY KEY(guild_id,key));
                 CREATE TABLE IF NOT EXISTS tickets(channel_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,claimed_by INTEGER,status TEXT NOT NULL,opened_at REAL NOT NULL);
+                CREATE UNIQUE INDEX IF NOT EXISTS one_open_ticket_per_user ON tickets(guild_id,user_id) WHERE status='open';
                 CREATE TABLE IF NOT EXISTS giveaways(message_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,channel_id INTEGER NOT NULL,host_id INTEGER NOT NULL,prize TEXT NOT NULL,winner_count INTEGER NOT NULL,ends_at REAL NOT NULL,status TEXT NOT NULL,winners_json TEXT NOT NULL DEFAULT '[]');
                 CREATE TABLE IF NOT EXISTS giveaway_entries(message_id INTEGER NOT NULL,user_id INTEGER NOT NULL,PRIMARY KEY(message_id,user_id));
                 CREATE TABLE IF NOT EXISTS drops(message_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,prize TEXT NOT NULL,status TEXT NOT NULL,winner_id INTEGER);
                 CREATE TABLE IF NOT EXISTS portfolio_apps(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id INTEGER NOT NULL,applicant_id INTEGER NOT NULL,images_json TEXT NOT NULL,review_message_id INTEGER,status TEXT NOT NULL,created_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS portfolio_images(app_id INTEGER NOT NULL,position INTEGER NOT NULL,filename TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(app_id,position));
                 CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,rating INTEGER NOT NULL,comment TEXT NOT NULL,created_at REAL NOT NULL);
             """)
             await db.commit()
@@ -134,12 +136,12 @@ async def send_ephemeral(interaction: discord.Interaction, text: str) -> None:
 
 
 # Welcome system
-welcome_group = app_commands.Group(name="welcome", description="Configure and test welcome messages")
+welcome_group = app_commands.Group(name="welcome", description="הגדרת הודעות קבלת פנים", guild_only=True)
 
 
-@welcome_group.command(name="setup", description="Configure welcome messages for this server")
+@welcome_group.command(name="setup", description="הגדרת ערוץ, הודעה ותפקיד אוטומטי")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(channel="Where welcome messages are sent", message="Optional template: {mention}, {user}, {server}, {count}", role="Optional role automatically granted to new members")
+@app_commands.describe(channel="ערוץ לשליחת הודעות קבלת פנים", message="תבנית אופציונלית: {mention}, {user}, {server}, {count}", role="תפקיד אופציונלי למשתמשים חדשים")
 async def welcome_setup(interaction: discord.Interaction, channel: discord.TextChannel, message: Optional[str] = None, role: Optional[discord.Role] = None):
     await set_setting(interaction.guild_id, "welcome_channel", str(channel.id))
     await set_setting(interaction.guild_id, "welcome_message", message)
@@ -147,7 +149,7 @@ async def welcome_setup(interaction: discord.Interaction, channel: discord.TextC
     await send_ephemeral(interaction, "הגדרות קבלת הפנים נשמרו בהצלחה.")
 
 
-@welcome_group.command(name="test", description="Send a test welcome message")
+@welcome_group.command(name="test", description="שליחת הודעת קבלת פנים לבדיקה")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def welcome_test(interaction: discord.Interaction):
     channel_id = await get_setting(interaction.guild_id, "welcome_channel")
@@ -176,6 +178,11 @@ async def on_member_join(member: discord.Member):
         if role:
             try:
                 await member.add_roles(role, reason="תפקיד אוטומטי בהצטרפות")
+            except aiosqlite.IntegrityError:
+                await channel.delete(reason="כבר קיימת פנייה פתוחה למשתמש")
+                current = await db_one("SELECT channel_id FROM tickets WHERE guild_id=? AND user_id=? AND status='open'", (guild.id, interaction.user.id))
+                existing_channel = guild.get_channel(current["channel_id"]) if current else None
+                await send_ephemeral(interaction, f"כבר יש לכם פנייה פתוחה: {existing_channel.mention if existing_channel else 'הפנייה הקיימת אינה זמינה'}.")
             except discord.Forbidden:
                 log.warning("Missing permission to assign welcome role in guild %s", member.guild.id)
     channel_id = await get_setting(member.guild.id, "welcome_channel")
@@ -184,8 +191,16 @@ async def on_member_join(member: discord.Member):
         template = await get_setting(member.guild.id, "welcome_message")
         embed = make_welcome_embed(member.guild, member)
         if template:
-            text = template[:2000].format(mention=member.mention, user=discord.utils.escape_markdown(member.name), server=discord.utils.escape_markdown(member.guild.name), count=member.guild.member_count or 0)
-            await channel.send(content=text, embed=embed)
+            replacements = {
+                "{mention}": member.mention,
+                "{user}": discord.utils.escape_markdown(member.name),
+                "{server}": discord.utils.escape_markdown(member.guild.name),
+                "{count}": str(member.guild.member_count or 0),
+            }
+            text = template[:2000]
+            for placeholder, value in replacements.items():
+                text = text.replace(placeholder, value)
+            await channel.send(content=text, embed=embed, allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
         else:
             await channel.send(embed=embed)
 
@@ -268,12 +283,12 @@ async def close_ticket_channel(channel, actor: discord.Member, interaction: Opti
     await channel.delete(reason=f"פנייה נסגרה על ידי {actor}")
 
 
-ticket_group = app_commands.Group(name="ticket", description="Manage private support tickets")
+ticket_group = app_commands.Group(name="ticket", description="ניהול פניות פרטיות", guild_only=True)
 
 
-@ticket_group.command(name="setup", description="Set up ticket panel and staff permissions")
+@ticket_group.command(name="setup", description="הגדרת פאנל פניות, צוות ויומן")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(panel_channel="Channel where the ticket panel will be posted", staff_role="Role allowed to view and manage tickets", log_channel="Optional channel for transcripts")
+@app_commands.describe(panel_channel="ערוץ לפרסום פאנל הפניות", staff_role="תפקיד הצוות שמנהל פניות", log_channel="ערוץ אופציונלי לתמלילי פניות")
 async def ticket_setup(interaction: discord.Interaction, panel_channel: discord.TextChannel, staff_role: discord.Role, log_channel: Optional[discord.TextChannel] = None):
     await set_setting(interaction.guild_id, "ticket_panel_channel", str(panel_channel.id))
     await set_setting(interaction.guild_id, "ticket_staff_role", str(staff_role.id))
@@ -282,7 +297,7 @@ async def ticket_setup(interaction: discord.Interaction, panel_channel: discord.
     await send_ephemeral(interaction, "מערכת הפניות הוגדרה והפאנל פורסם.")
 
 
-@ticket_group.command(name="panel", description="Post the ticket panel in the configured channel")
+@ticket_group.command(name="panel", description="פרסום פאנל הפניות בערוץ שהוגדר")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def ticket_panel(interaction: discord.Interaction):
     channel_id = await get_setting(interaction.guild_id, "ticket_panel_channel")
@@ -297,7 +312,7 @@ async def find_current_ticket(interaction: discord.Interaction):
     return await db_one("SELECT * FROM tickets WHERE channel_id=? AND status='open'", (interaction.channel_id,))
 
 
-@ticket_group.command(name="close", description="Close the ticket in this channel")
+@ticket_group.command(name="close", description="סגירת הפנייה בערוץ הנוכחי")
 async def ticket_close(interaction: discord.Interaction):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return await send_ephemeral(interaction, "הפקודה זמינה רק בתוך שרת.")
@@ -308,7 +323,7 @@ async def ticket_close(interaction: discord.Interaction):
     await close_ticket_channel(interaction.channel, interaction.user, interaction)
 
 
-@ticket_group.command(name="claim", description="Claim the ticket in this channel")
+@ticket_group.command(name="claim", description="לקיחת אחריות על הפנייה הנוכחית")
 async def ticket_claim(interaction: discord.Interaction):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return await send_ephemeral(interaction, "הפקודה זמינה רק בתוך שרת.")
@@ -348,7 +363,9 @@ async def finish_giveaway(message_id: int, forced: bool = False) -> str:
         return "ההגרלה עדיין לא הסתיימה."
     entries = await db_all("SELECT user_id FROM giveaway_entries WHERE message_id=?", (message_id,))
     winners = random.sample([entry["user_id"] for entry in entries], min(row["winner_count"], len(entries)))
-    await db_execute("UPDATE giveaways SET status='ended',winners_json=? WHERE message_id=? AND status='active'", (json.dumps(winners), message_id))
+    changed = await db_execute("UPDATE giveaways SET status='ended',winners_json=? WHERE message_id=? AND status='active'", (json.dumps(winners), message_id))
+    if changed != 1:
+        return "ההגרלה כבר הסתיימה."
     channel = bot.get_channel(row["channel_id"])
     if isinstance(channel, discord.TextChannel):
         try:
@@ -368,12 +385,12 @@ def giveaway_embed(prize: str, winners: list[int], ended: bool = False, ends_at:
     return hebrew_embed("🎉 הגרלה 🎉", f"**הפרס:** {prize}\n**מספר זוכים:** {count}\n**מסתיימת:** <t:{int(ends_at)}:R>\nלחצו על הכפתור כדי להשתתף!", discord.Color.gold())
 
 
-giveaway_group = app_commands.Group(name="giveaway", description="Create and manage giveaways")
+giveaway_group = app_commands.Group(name="giveaway", description="יצירה וניהול של הגרלות", guild_only=True)
 
 
-@giveaway_group.command(name="start", description="Start a giveaway")
+@giveaway_group.command(name="start", description="יצירת הגרלה חדשה")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(prize="Giveaway prize", duration="Duration such as 30m, 4h, or 2d", winners="Number of winners")
+@app_commands.describe(prize="הפרס בהגרלה", duration="משך כגון 30m, 4h או 2d", winners="מספר הזוכים")
 async def giveaway_start(interaction: discord.Interaction, prize: app_commands.Range[str, 1, 150], duration: str, winners: app_commands.Range[int, 1, 20] = 1):
     seconds = parse_duration(duration)
     if seconds is None:
@@ -395,9 +412,9 @@ async def get_giveaway_message_id(interaction: discord.Interaction, message_id: 
     return row["message_id"] if row else None
 
 
-@giveaway_group.command(name="end", description="End a giveaway early")
+@giveaway_group.command(name="end", description="סיום הגרלה פעילה")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(message_id="Optional giveaway message ID; defaults to the latest active giveaway")
+@app_commands.describe(message_id="מזהה הודעת ההגרלה; ברירת מחדל היא ההגרלה הפעילה האחרונה")
 async def giveaway_end(interaction: discord.Interaction, message_id: Optional[str] = None):
     target = await get_giveaway_message_id(interaction, message_id)
     if not target:
@@ -406,9 +423,9 @@ async def giveaway_end(interaction: discord.Interaction, message_id: Optional[st
     await send_ephemeral(interaction, result)
 
 
-@giveaway_group.command(name="cancel", description="Cancel a giveaway without selecting winners")
+@giveaway_group.command(name="cancel", description="ביטול הגרלה ללא בחירת זוכים")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(message_id="Optional giveaway message ID; defaults to the latest active giveaway")
+@app_commands.describe(message_id="מזהה הודעת ההגרלה; ברירת מחדל היא ההגרלה הפעילה האחרונה")
 async def giveaway_cancel(interaction: discord.Interaction, message_id: Optional[str] = None):
     target = await get_giveaway_message_id(interaction, message_id)
     row = await db_one("SELECT * FROM giveaways WHERE message_id=? AND status='active'", (target,)) if target else None
@@ -425,9 +442,9 @@ async def giveaway_cancel(interaction: discord.Interaction, message_id: Optional
     await send_ephemeral(interaction, "ההגרלה בוטלה.")
 
 
-@giveaway_group.command(name="reroll", description="Select replacement giveaway winners")
+@giveaway_group.command(name="reroll", description="בחירה מחדש של זוכים")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(message_id="Giveaway message ID; defaults to the latest ended giveaway")
+@app_commands.describe(message_id="מזהה הודעת ההגרלה; ברירת מחדל היא ההגרלה האחרונה שהסתיימה")
 async def giveaway_reroll(interaction: discord.Interaction, message_id: Optional[str] = None):
     if message_id:
         try:
@@ -468,12 +485,12 @@ class DropView(discord.ui.View):
         await interaction.response.edit_message(embed=hebrew_embed("הפרס נלקח!", f"{interaction.user.mention} זכו ב־**{row['prize']}** ⚡", discord.Color.green()), view=None)
 
 
-fast_group = app_commands.Group(name="fast", description="Run a fast-drop prize event")
+fast_group = app_commands.Group(name="fast", description="ניהול דרופים מהירים", guild_only=True)
 
 
-@fast_group.command(name="drop", description="Create a first-click-wins prize drop")
+@fast_group.command(name="drop", description="יצירת דרופ שבו הראשון זוכה")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(prize="The prize to give to the first member who clicks")
+@app_commands.describe(prize="הפרס למשתמש הראשון שילחץ")
 async def fast_drop(interaction: discord.Interaction, prize: app_commands.Range[str, 1, 150]):
     await interaction.response.defer(ephemeral=True)
     message = await interaction.channel.send(embed=hebrew_embed("⚡ דרופ מהיר!", f"הראשונים שילחצו על הכפתור יזכו ב־**{prize}**!", discord.Color.orange()), view=DropView())
@@ -509,8 +526,8 @@ class PortfolioReviewView(discord.ui.View):
                 overwrites[member] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
             portfolio_channel = await interaction.guild.create_text_channel(channel_name, category=category if isinstance(category, discord.CategoryChannel) else None, overwrites=overwrites, topic=f"תיק העבודות של {username}")
             await portfolio_channel.send(embed=hebrew_embed(f"תיק העבודות של {username}", "הבקשה אושרה. בהצלחה!", discord.Color.green()))
-            for url in json.loads(app["images_json"]):
-                await portfolio_channel.send(url)
+            images = await db_all("SELECT filename,data FROM portfolio_images WHERE app_id=? ORDER BY position", (app["id"],))
+            await portfolio_channel.send(files=[discord.File(io.BytesIO(image["data"]), filename=image["filename"]) for image in images])
             await db_execute("UPDATE portfolio_apps SET status='approved' WHERE id=?", (app["id"],))
             await interaction.response.edit_message(embed=hebrew_embed("בקשת תיק עבודות אושרה", f"הערוץ נוצר: {portfolio_channel.mention}", discord.Color.green()), view=None)
         else:
@@ -526,19 +543,23 @@ class PortfolioReviewView(discord.ui.View):
         await self.review(interaction, False)
 
 
-portfolio_group = app_commands.Group(name="portfolio", description="Configure and review member portfolios")
+portfolio_group = app_commands.Group(name="portfolio", description="הגשת תיקי עבודות ובדיקתם", guild_only=True)
 
 
-@portfolio_group.command(name="setup", description="Configure portfolio application and review channels")
+@portfolio_group.command(name="setup", description="הגדרת ערוצי הגשה, בדיקה ותיקים")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(panel_channel="Channel for the application panel", review_channel="Private staff channel for applications", staff_role="Role allowed to review applications", category="Optional category for approved portfolios")
+@app_commands.describe(panel_channel="ערוץ פאנל ההגשה", review_channel="ערוץ צוות לבדיקת בקשות", staff_role="תפקיד הצוות שמאשר בקשות", category="קטגוריה אופציונלית לתיקים שאושרו")
 async def portfolio_setup(interaction: discord.Interaction, panel_channel: discord.TextChannel, review_channel: discord.TextChannel, staff_role: discord.Role, category: Optional[discord.CategoryChannel] = None):
     for key, value in (("portfolio_panel_channel", panel_channel.id), ("portfolio_review_channel", review_channel.id), ("portfolio_staff_role", staff_role.id), ("portfolio_category", category.id if category else None)):
         await set_setting(interaction.guild_id, key, str(value) if value is not None else None)
+    await review_channel.set_permissions(interaction.guild.default_role, view_channel=False)
+    await review_channel.set_permissions(staff_role, view_channel=True, send_messages=True, read_message_history=True)
+    if interaction.guild.me:
+        await review_channel.set_permissions(interaction.guild.me, view_channel=True, send_messages=True, read_message_history=True, embed_links=True)
     await send_ephemeral(interaction, "מערכת תיקי העבודות הוגדרה.")
 
 
-@portfolio_group.command(name="panel", description="Post the portfolio application panel")
+@portfolio_group.command(name="panel", description="פרסום פאנל הגשת תיק עבודות")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def portfolio_panel(interaction: discord.Interaction):
     channel_id = await get_setting(interaction.guild_id, "portfolio_panel_channel")
@@ -549,8 +570,8 @@ async def portfolio_panel(interaction: discord.Interaction):
     await send_ephemeral(interaction, "פאנל תיק העבודות פורסם.")
 
 
-@portfolio_group.command(name="apply", description="Submit a portfolio with exactly three images")
-@app_commands.describe(image1="First image", image2="Second image", image3="Third image")
+@portfolio_group.command(name="apply", description="הגשת תיק עבודות עם שלוש תמונות")
+@app_commands.describe(image1="תמונה ראשונה", image2="תמונה שנייה", image3="תמונה שלישית")
 async def portfolio_apply(interaction: discord.Interaction, image1: discord.Attachment, image2: discord.Attachment, image3: discord.Attachment):
     if not interaction.guild:
         return await send_ephemeral(interaction, "ניתן להגיש בקשה רק בתוך שרת.")
@@ -567,17 +588,23 @@ async def portfolio_apply(interaction: discord.Interaction, image1: discord.Atta
     if pending:
         return await send_ephemeral(interaction, "כבר קיימת לכם בקשה שממתינה לבדיקה.")
     await interaction.response.defer(ephemeral=True)
+    image_data = [await attachment.read() for attachment in images]
+    extension_by_type = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+    filenames = [f"image-{index}.{extension_by_type[(attachment.content_type or '').split(';')[0].lower()]}" for index, attachment in enumerate(images, start=1)]
     cursor_connection = await aiosqlite.connect(DATABASE_PATH)
     try:
-        cursor = await cursor_connection.execute("INSERT INTO portfolio_apps(guild_id,applicant_id,images_json,status,created_at) VALUES(?,?,?,'pending',?)", (interaction.guild_id, interaction.user.id, json.dumps([a.url for a in images]), utcnow()))
+        cursor = await cursor_connection.execute("INSERT INTO portfolio_apps(guild_id,applicant_id,images_json,status,created_at) VALUES(?,?,?,'pending',?)", (interaction.guild_id, interaction.user.id, json.dumps(filenames), utcnow()))
         await cursor_connection.commit()
         app_id = cursor.lastrowid
+        await cursor_connection.executemany("INSERT INTO portfolio_images(app_id,position,filename,data) VALUES(?,?,?,?)", [(app_id, index, filename, data) for index, (filename, data) in enumerate(zip(filenames, image_data), start=1)])
+        await cursor_connection.commit()
     finally:
         await cursor_connection.close()
     embed = hebrew_embed("בקשת תיק עבודות חדשה", f"משתמש: {interaction.user.mention}\nמזהה בקשה: `{app_id}`\nמצורפות שלוש תמונות לבדיקה.", discord.Color.blurple())
-    embed.set_image(url=image1.url)
-    embed.add_field(name="תמונות נוספות", value=f"[תמונה 2]({image2.url}) • [תמונה 3]({image3.url})")
-    review_message = await review_channel.send(embed=embed, view=PortfolioReviewView())
+    embed.set_image(url=f"attachment://{filenames[0]}")
+    embed.add_field(name="תמונות נוספות", value=f"{filenames[1]} • {filenames[2]}")
+    review_files = [discord.File(io.BytesIO(data), filename=filename) for filename, data in zip(filenames, image_data)]
+    review_message = await review_channel.send(embed=embed, files=review_files, view=PortfolioReviewView())
     await db_execute("UPDATE portfolio_apps SET review_message_id=? WHERE id=?", (review_message.id, app_id))
     await interaction.followup.send("הבקשה נשלחה לצוות לבדיקה.", ephemeral=True)
 
@@ -620,10 +647,10 @@ class FeedbackRatingButton(discord.ui.Button):
         await interaction.response.send_modal(FeedbackModal(self.rating))
 
 
-feedback_group = app_commands.Group(name="feedback", description="Configure the feedback panel")
+feedback_group = app_commands.Group(name="feedback", description="הגדרת פאנל משוב", guild_only=True)
 
 
-@feedback_group.command(name="setup", description="Configure the channel that receives feedback")
+@feedback_group.command(name="setup", description="הגדרת ערוץ קבלת המשוב")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def feedback_setup(interaction: discord.Interaction, channel: discord.TextChannel):
     await set_setting(interaction.guild_id, "feedback_channel", str(channel.id))
@@ -631,9 +658,9 @@ async def feedback_setup(interaction: discord.Interaction, channel: discord.Text
     await send_ephemeral(interaction, "ערוץ המשוב הוגדר.")
 
 
-@feedback_group.command(name="panel", description="Post the feedback rating panel")
+@feedback_group.command(name="panel", description="פרסום פאנל דירוג ומשוב")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(channel="Optional channel for the rating panel")
+@app_commands.describe(channel="ערוץ לפרסום הפאנל (אופציונלי)")
 async def feedback_panel(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None):
     target = channel
     if not target:
@@ -649,12 +676,12 @@ bot.tree.add_command(feedback_group)
 
 
 # Admin message sending
-message_group = app_commands.Group(name="message", description="Send an announcement")
+message_group = app_commands.Group(name="message", description="שליחת הודעה לערוץ", guild_only=True)
 
 
-@message_group.command(name="send", description="Send a custom message or embed to a channel")
+@message_group.command(name="send", description="שליחת הודעה או הטמעה לערוץ")
 @app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(channel="Destination channel", content="Optional plain message", title="Optional embed title", description="Optional embed description", color="Hex color such as #5865F2", footer="Optional embed footer")
+@app_commands.describe(channel="ערוץ היעד", content="הודעה רגילה (אופציונלי)", title="כותרת להטמעה", description="תיאור להטמעה", color="צבע HEX כגון #5865F2", footer="כותרת תחתונה")
 async def message_send(interaction: discord.Interaction, channel: discord.TextChannel, content: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None, color: Optional[str] = None, footer: Optional[str] = None):
     if not content and not title and not description:
         return await send_ephemeral(interaction, "יש לספק הודעה או כותרת/תיאור להטמעה.")
@@ -680,10 +707,10 @@ bot.tree.add_command(message_group)
 
 
 # Background removal
-background_group = app_commands.Group(name="background", description="Configure automatic image background removal")
+background_group = app_commands.Group(name="background", description="הגדרת הסרת רקע מתמונות", guild_only=True)
 
 
-@background_group.command(name="setup", description="Set the channel where image backgrounds are removed")
+@background_group.command(name="setup", description="בחירת ערוץ להסרת רקע")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def background_setup(interaction: discord.Interaction, channel: discord.TextChannel):
     await set_setting(interaction.guild_id, "background_channel", str(channel.id))
